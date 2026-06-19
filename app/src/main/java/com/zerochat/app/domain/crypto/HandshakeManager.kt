@@ -1,0 +1,283 @@
+package com.zerochat.app.domain.crypto
+
+import android.util.Log
+import uniffi.nym_transport.*
+import java.security.SecureRandom
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Handshake Manager - SPAKE2+ Password-Authenticated Key Exchange
+ * 
+ * Implements mutual authentication using shared secret.
+ * Both parties derive the same session key if they have the same secret.
+ * 
+ * Security Properties:
+ * - Password-authenticated: Prevents MITM without shared secret
+ * - Forward secrecy: Session keys are ephemeral
+ * - Mutual authentication: Both parties verify each other
+ * - No plaintext password transmission
+ */
+@Singleton
+class HandshakeManager @Inject constructor(
+    private val keyManager: KeyManager
+) {
+    
+    companion object {
+        private const val TAG = "HandshakeManager"
+    }
+    
+    // Volatile: Handshake handle exists only during handshake
+    @Volatile
+    private var handleId: ULong? = null
+    
+    /**
+     * Generate a random 32-byte nonce for role election.
+     * This allows us to start symmetrically without determining role first.
+     */
+    fun generateElectionNonce(): ByteArray {
+        val nonce = ByteArray(16) // 128-bit
+        SecureRandom().nextBytes(nonce)
+        return nonce
+    }
+
+    /**
+     * Deterministically derive role based on commitment comparison.
+     * Lexicographic byte-wise comparison.
+     * STRICT RULE: if my_nonce < peer_nonce -> INITIATOR
+     * 
+     * @param myNonce My election nonce
+     * @param peerNonce Peer's election nonce
+     * @return Derived role (INITIATOR or RESPONDER)
+     */
+    fun determineRole(myNonce: ByteArray, peerNonce: ByteArray): HandshakeRole? {
+        if (myNonce.contentEquals(peerNonce)) {
+            return null
+        }
+
+        // Byte-wise lexicographic comparison
+        for (i in 0 until minOf(myNonce.size, peerNonce.size)) {
+            val b1 = myNonce[i].toInt() and 0xFF
+            val b2 = peerNonce[i].toInt() and 0xFF
+            
+            // STRICT: smaller nonce = INITIATOR
+            if (b1 < b2) return HandshakeRole.INITIATOR
+            if (b1 > b2) return HandshakeRole.RESPONDER
+        }
+        
+        // If prefix matches, shorter nonce is smaller
+        return if (myNonce.size < peerNonce.size) HandshakeRole.INITIATOR else HandshakeRole.RESPONDER
+    }
+    
+    /**
+     * Start handshake as initiator (Alice)
+     * 
+     * @param sharedSecret The shared secret exchanged out-of-band
+     * @return Commitment message to send to peer via rendezvous
+     */
+    fun startAsInitiator(sharedSecret: String): Result<ByteArray> {
+        return try {
+            Log.i(TAG, "Starting SPAKE2+ handshake as initiator")
+            
+            val password = sharedSecret.toByteArray(Charsets.UTF_8)
+            val result = spake2StartInitiatorWrapper(password.map { it.toUByte() })
+            
+            // Save handle ID for finish call
+            handleId = result.handleId
+            
+            val commitment = result.outboundMsg.map { it.toByte() }.toByteArray()
+            Log.i(TAG, "Generated commitment (${commitment.size} bytes), handle=$handleId")
+            
+            Result.success(commitment)
+        } catch (e: Spake2Exception) {
+            Log.e(TAG, "Failed to start handshake: ${e.message}", e)
+            cleanup()
+            Result.failure(e)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error in handshake: ${e.message}", e)
+            cleanup()
+            Result.failure(e)
+        }
+    }
+    
+    /**
+     * Finish handshake as initiator
+     * 
+     * @param peerResponse Response message from peer
+     * @return Session handle (key stays in Rust memory)
+     */
+    fun finishAsInitiator(peerResponse: ByteArray): Result<ULong> {
+        return try {
+            val id = handleId ?: return Result.failure(
+                IllegalStateException("No handshake in progress")
+            )
+            
+            Log.i(TAG, "Finishing SPAKE2+ handshake as initiator with handle=$id")
+            
+            val responseList = peerResponse.map { it.toUByte() }
+            
+            // Returns session handle — key NEVER crosses FFI
+            val sessionHandle = spake2FinishInitiatorWrapper(id, responseList)
+            
+            Log.i(TAG, "Handshake complete! Session handle: $sessionHandle")
+            
+            // Clear handshake state
+            handleId = null
+            
+            Result.success(sessionHandle)
+        } catch (e: Spake2Exception) {
+            Log.e(TAG, "Handshake failed: ${e.message}", e)
+            cleanup()
+            Result.failure(e)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error finishing handshake: ${e.message}", e)
+            cleanup()
+            Result.failure(e)
+        }
+    }
+    
+    /**
+     * Process handshake as responder (Bob)
+     * 
+     * @param sharedSecret The shared secret exchanged out-of-band
+     * @param peerCommitment Commitment message from peer
+     * @return Pair of (response message, session handle)
+     */
+    fun processAsResponder(sharedSecret: String, peerCommitment: ByteArray): Result<Pair<ByteArray, ULong>> {
+        return try {
+            Log.i(TAG, "Processing SPAKE2+ handshake as responder")
+            
+            val password = sharedSecret.toByteArray(Charsets.UTF_8)
+            val passwordList = password.map { it.toUByte() }
+            val commitmentList = peerCommitment.map { it.toUByte() }
+            
+            val result = spake2StartResponderWrapper(passwordList, commitmentList)
+            
+            val response = result.outboundMsg.map { it.toByte() }.toByteArray()
+            val sessionHandle = result.sessionHandle
+            
+            Log.i(TAG, "Handshake complete! Session handle: $sessionHandle")
+            
+            Result.success(Pair(response, sessionHandle))
+        } catch (e: Spake2Exception) {
+            Log.e(TAG, "Handshake failed: ${e.message}", e)
+            Result.failure(e)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error in handshake: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+    
+    /**
+     * Generate confirmation message for mutual verification
+     * 
+     * Delegates to Rust FFI — uses typed role enum (0=INITIATOR, 1=RESPONDER).
+     * Session key never leaves Rust memory.
+     * 
+     * @param sessionHandle The session handle from SPAKE2+ handshake
+     * @param role 0 for INITIATOR, 1 for RESPONDER
+     * @return Confirmation message (32 bytes)
+     */
+    fun generateConfirmation(sessionHandle: ULong, role: UByte): ByteArray {
+        val confirmation = sessionGenerateConfirmationWrapper(sessionHandle, role)
+            .map { it.toByte() }
+            .toByteArray()
+        Log.i(TAG, "Generated confirmation for role: $role")
+        return confirmation
+    }
+    
+    /**
+     * Verify peer's confirmation message
+     * 
+     * Delegates to Rust FFI — uses typed role enum.
+     * 
+     * @param sessionHandle The session handle from SPAKE2+ handshake
+     * @param confirmation Peer's confirmation message
+     * @param peerRole 0 for INITIATOR, 1 for RESPONDER
+     * @return True if confirmation is valid
+     */
+    fun verifyConfirmation(
+        sessionHandle: ULong, 
+        confirmation: ByteArray, 
+        peerRole: UByte
+    ): Boolean {
+        return try {
+            val confirmationList = confirmation.map { it.toUByte() }
+            val verified = sessionVerifyConfirmationWrapper(sessionHandle, confirmationList, peerRole)
+            
+            if (verified) {
+                Log.i(TAG, "✓ Peer confirmation verified for role: $peerRole")
+            } else {
+                Log.e(TAG, "❌ Peer confirmation FAILED for role: $peerRole")
+            }
+            
+            verified
+        } catch (e: Exception) {
+            Log.e(TAG, "Confirmation verification error: ${e.message}", e)
+            false
+        }
+    }
+    
+    /**
+     * Clear all handshake state and cleanup Rust-side handle
+     */
+    fun cleanup() {
+        handleId?.let { id ->
+            try {
+                spake2CleanupStateWrapper(id)
+                Log.d(TAG, "Cleaned up SPAKE2+ handle=$id")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to cleanup SPAKE2+ handle: ${e.message}")
+            }
+        }
+        handleId = null
+    }
+    
+    /**
+     * Clear all handshake state
+     */
+    fun clearState() {
+        cleanup()
+    }
+    
+    /**
+     * Secure wipe: Overwrite with zeros before deallocation
+     */
+    private fun secureWipe(data: ByteArray?) {
+        data?.let { bytes ->
+            for (i in bytes.indices) {
+                bytes[i] = 0
+            }
+        }
+    }
+}
+
+/**
+ * Handshake Roles
+ */
+enum class HandshakeRole {
+    INITIATOR,
+    RESPONDER
+}
+
+/**
+ * Session keys derived from SPAKE2+ shared secret
+ */
+data class SessionKeys(
+    val encryptionKey: ByteArray,
+    val macKey: ByteArray
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as SessionKeys
+        return encryptionKey.contentEquals(other.encryptionKey) &&
+                macKey.contentEquals(other.macKey)
+    }
+
+    override fun hashCode(): Int {
+        var result = encryptionKey.contentHashCode()
+        result = 31 * result + macKey.contentHashCode()
+        return result
+    }
+}
